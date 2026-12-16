@@ -55,12 +55,12 @@ ul { list-style: none; padding: 0; margin: 0; }
 .gr-head { fill: #9aa0a6; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
 .gr-node rect { fill: #1b1e24; stroke: #3b4a63; }
 .gr-node { cursor: default; }
-.gr-producer, .gr-consumer { cursor: pointer; }
+.gr-producer, .gr-reader { cursor: pointer; }
 .gr-producer rect { stroke: #b5e48c; }
-.gr-consumer rect { stroke: #8ecbff; }
+.gr-reader rect { stroke: #8ecbff; }
 .gr-subject rect { stroke: #c9b6ff; }
 .gr-stream rect { stroke: #ffb454; }
-.gr-durable rect { stroke: #8ee4d9; }
+.gr-durable rect { stroke: #ffa6e8; }
 .gr-admin rect { stroke: #ff6b6b; }
 .gr-admin .gr-sub { fill: #ff9b9b; }
 .gr-idle rect { stroke-dasharray: 3 3; }
@@ -5728,7 +5728,7 @@ function matrixChooseView(principalCount, chosen) {
 }
 
 // --- src/ui/graph.mjs ---
-// The layered graph: producers, data subjects, streams, consumers, left to
+// The layered graph: producers, data subjects, streams, readers, left to
 // right, as inline SVG. layout() decides where everything goes and renderGraph()
 // draws it; both are pure and neither touches the DOM, so they test without one.
 //
@@ -5741,10 +5741,15 @@ function matrixChooseView(principalCount, chosen) {
 //                    the matrix, so a row of only plumbing is not read as nothing.
 //   2 streams        DERIVED here, from each principal's `reads` (the decoded
 //                    $JS.API read grants and $JS.ACK grants).
-//   3 consumers      principals that subscribe, or read a stream, plus the named
-//                    durable consumers those reads decode to.
+//   3 readers        principals that subscribe, or read a stream, plus the named
+//                    durable consumers those reads decode to. The column is
+//                    READERS, not consumers, because a JetStream CONSUMER is a
+//                    cursor on a stream and a principal holding a plain
+//                    subscribe grant is not one. The durable nodes in this
+//                    column are the real consumers; they carry `on <stream>`
+//                    and a stream edge, and a reader node has neither.
 //
-// STREAMS AND CONSUMERS ARE NOT MODEL NODES. The model has accounts, principals,
+// STREAMS AND DURABLES ARE NOT MODEL NODES. The model has accounts, principals,
 // subjects and edges only; a stream exists solely as classifySubject's decode of
 // a $JS grant. Their `ref` is the composite key the checks use --
 // `<account>/<stream>` and `<account>/<stream>/<name>` -- so a reader joining
@@ -5756,14 +5761,14 @@ function matrixChooseView(principalCount, chosen) {
 // tuple, `["stream", account, stream]` or `["durable", account, stream, name]`.
 // That cannot collide: JSON.stringify over an array of strings is injective, so
 // two different tuples give different ids; every tuple id starts with `[`; and
-// the model's ids (`subj_`, `prin_`, and `<prin id>/consumer`) are limited to
+// the model's ids (`subj_`, `prin_`, and `<prin id>/reader`) are limited to
 // letters, digits, `_` and `/` and never start with `[`. The three id spaces
 // therefore never meet.
 //
 // IDENTITY. Nothing is minted here that the model already has. A subject node's
 // id is the model's `subj_` id; a principal's producer node is the model's
 // `prin_` id. A principal can be a producer and a consumer at once, and one id
-// cannot sit in two columns, so its consumer-side node is `<prin id>/consumer`.
+// cannot sit in two columns, so its reading-side node is `<prin id>/reader`.
 // Every node carries `ref`, the model identity it stands for, so a later join
 // reads `ref` and never has to parse an id.
 //
@@ -5797,7 +5802,7 @@ function matrixChooseView(principalCount, chosen) {
 
 
 
-const GRAPH_COLUMN_NAMES = ['Producers', 'Data subjects', 'Streams', 'Consumers'];
+const GRAPH_COLUMN_NAMES = ['Producers', 'Data subjects', 'Streams', 'Readers'];
 const GRAPH_DATA_KINDS = new Set(['data', 'kv', 'objstore']);
 
 const GRAPH_NODE_W = 196;
@@ -5811,7 +5816,7 @@ const GRAPH_LABEL_MAX = 26;
 const GRAPH_SUB_MAX = 38;
 const GRAPH_SUB_ACCOUNT_MAX = 8;
 
-const GRAPH_KIND_RANK = { producer: 0, subject: 0, stream: 0, consumer: 0, durable: 1 };
+const GRAPH_KIND_RANK = { producer: 0, subject: 0, stream: 0, reader: 0, durable: 1 };
 const GRAPH_EDGE_RANK = { pub: 0, sub: 1, queue: 2, read: 3, deny: 4 };
 
 // THE SIZE GUARD. A graph is not drawn until the reader asks for it once it
@@ -5942,8 +5947,8 @@ function layout(model) {
   const producerNode = (p) => addNode({
     id: p.id, ref: p.id, kind: 'producer', column: 0, label: p.name, account: p.account, other: 0,
   });
-  const consumerNode = (p) => addNode({
-    id: `${p.id}/consumer`, ref: p.id, kind: 'consumer', column: 3, label: p.name, account: p.account, other: 0,
+  const readerNode = (p) => addNode({
+    id: `${p.id}/reader`, ref: p.id, kind: 'reader', column: 3, label: p.name, account: p.account, other: 0,
   });
 
   // Data subjects, and the producer and consumer edges around them.
@@ -5966,13 +5971,13 @@ function layout(model) {
         for (const [group, members] of s.queues) if (members.includes(pid)) groups.push(group);
       }
       groups.sort(graphCompare);
-      const edge = { kind: plain || groups.length === 0 ? 'sub' : 'queue', from: s.id, to: consumerNode(p).id };
+      const edge = { kind: plain || groups.length === 0 ? 'sub' : 'queue', from: s.id, to: readerNode(p).id };
       if (groups.length > 0) edge.groups = groups;
       edges.push(edge);
     }
     for (const pid of s.deniedSubscribe ?? []) {
       const p = byPrincipal.get(pid);
-      edges.push({ kind: 'deny', deny: 'subscribe', from: s.id, to: consumerNode(p).id });
+      edges.push({ kind: 'deny', deny: 'subscribe', from: s.id, to: readerNode(p).id });
     }
   }
 
@@ -5987,7 +5992,7 @@ function layout(model) {
       const streamId = JSON.stringify(['stream', p.account, ref.stream]);
       addNode({ id: streamId, ref: `${p.account}/${ref.stream}`, kind: 'stream', column: 2, label: ref.stream, account: p.account, other: 0 });
       const durables = [...(ref.durables ?? [])].sort(graphCompare);
-      const edge = { kind: 'read', from: streamId, to: consumerNode(p).id };
+      const edge = { kind: 'read', from: streamId, to: readerNode(p).id };
       if (durables.length > 0) edge.durables = durables;
       if (ref.arguable === true) edge.arguable = true;
       edges.push(edge);
@@ -6011,14 +6016,14 @@ function layout(model) {
   const admins = new Set();
   for (const p of principals) {
     const split = graphJetstreamSplit(p);
-    if (split.mayRead.length > 0) consumerNode(p).unnamed = true;
+    if (split.mayRead.length > 0) readerNode(p).unnamed = true;
     if (split.adminWrite.length > 0) admins.add(p.id);
   }
 
   // A principal must never vanish from a security picture: one with no drawn
   // grant is kept in the producer column, marked idle.
   const roles = new Set();
-  for (const n of nodes.values()) if (n.kind === 'producer' || n.kind === 'consumer') roles.add(n.ref);
+  for (const n of nodes.values()) if (n.kind === 'producer' || n.kind === 'reader') roles.add(n.ref);
   for (const p of principals) {
     if (!roles.has(p.id)) producerNode(p).idle = true;
   }
@@ -6026,7 +6031,7 @@ function layout(model) {
   const seen = new Set();
   const ordered = [...nodes.values()].sort((a, b) => graphCompare(a.column, b.column) || graphNodeSort(a, b));
   for (const n of ordered) {
-    if ((n.kind !== 'producer' && n.kind !== 'consumer') || seen.has(n.ref)) continue;
+    if ((n.kind !== 'producer' && n.kind !== 'reader') || seen.has(n.ref)) continue;
     seen.add(n.ref);
     n.other = other.get(n.ref) ?? 0;
     if (admins.has(n.ref)) n.admin = true;
@@ -6092,17 +6097,17 @@ function graphSubtitle(n) {
 }
 
 function graphNode(n, selected) {
-  const hit = selected !== null && selected !== undefined && n.ref === selected && (n.kind === 'producer' || n.kind === 'consumer');
+  const hit = selected !== null && selected !== undefined && n.ref === selected && (n.kind === 'producer' || n.kind === 'reader');
   const cls = `gr-node gr-${n.kind}${n.admin ? ' gr-admin' : ''}${n.idle ? ' gr-idle' : ''}${hit ? ' gr-selected' : ''}`;
   const named = n.kind === 'durable' ? `${n.account}/${n.stream}/${n.label}` : `${n.account}: ${n.label}`;
   const why = (n.unnamed ? ' (may read a stream this config does not name)' : '') + (n.admin ? ' (holds a wildcard JetStream admin grant: it writes, it reads nothing)' : '');
   const full = named + why;
-  const principal = n.kind === 'producer' || n.kind === 'consumer' ? graphH` data-graph-principal="${n.ref}" tabindex="0" role="button"` : '';
+  const principal = n.kind === 'producer' || n.kind === 'reader' ? graphH` data-graph-principal="${n.ref}" tabindex="0" role="button"` : '';
   return graphH`<g class="${cls}" data-node="${n.id}" data-ref="${n.ref}" data-kind="${n.kind}" data-column="${n.column}" data-account="${n.account}"${principal}><title>${full}</title><rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="4"/><text class="gr-label" x="${n.x + 8}" y="${n.y + 14}">${graphClip(n.label, GRAPH_LABEL_MAX)}</text><text class="gr-sub" x="${n.x + 8}" y="${n.y + 27}">${graphClip(graphSubtitle(n), GRAPH_SUB_MAX)}</text></g>`;
 }
 
 function graphEdgeTip(e, a, b) {
-  if (e.kind !== 'read' || b.kind !== 'consumer') return '';
+  if (e.kind !== 'read' || b.kind !== 'reader') return '';
   const how = e.durables === undefined ? 'with no durable named' : `through durable ${e.durables.join(', ')}`;
   const caveat = e.arguable ? ' (a snapshot or restore grant: whether it reads or writes is not asserted)' : '';
   return `${b.label} reads ${a.label} ${how}${caveat}`;
@@ -6192,8 +6197,8 @@ function renderGraph(model, selectedId = null, drawAnyway = false) {
   );
   const edges = laid.edges.filter((e) => byId.has(e.from) && byId.has(e.to)).map((e) => graphEdge(e, byId));
   const nodes = laid.nodes.map((n) => graphNode(n, selectedId));
-  const svg = graphH`<div class="gr-wrap"><svg class="gr" viewBox="0 0 ${laid.width} ${laid.height}" width="${laid.width}" height="${laid.height}" role="group" aria-label="Layered graph: producers, data subjects, streams, consumers">${heads}<g class="gr-edges">${edges}</g><g class="gr-nodes">${nodes}</g></svg></div>`;
-  const legend = graphH`<p class="gr-legend">Left to right: who publishes, the data subjects, the streams read, who consumes. Solid lines are grants, dashed struck lines are denies, a queue line subscribes only inside its group. Click a principal to see its comment.</p>`;
+  const svg = graphH`<div class="gr-wrap"><svg class="gr" viewBox="0 0 ${laid.width} ${laid.height}" width="${laid.width}" height="${laid.height}" role="group" aria-label="Layered graph: producers, data subjects, streams, readers">${heads}<g class="gr-edges">${edges}</g><g class="gr-nodes">${nodes}</g></svg></div>`;
+  const legend = graphH`<p class="gr-legend">Left to right: who publishes, the data subjects, the streams read, who reads. A durable node is a JetStream consumer, a cursor on the stream beside it; a plain reader node is not one. Solid lines are grants, dashed struck lines are denies, a queue line subscribes only inside its group. Click a principal to see its comment.</p>`;
   const detail = selectedId === null || selectedId === undefined ? '' : graphDetail(model, selectedId);
   return graphH`<div class="graph-view">${legend}${svg}${graphNote(laid)}${detail}</div>`.html;
 }
